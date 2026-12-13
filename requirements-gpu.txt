@@ -1,0 +1,10 @@
+# GPU environment dependencies for Google Colab Pro (NVIDIA L4) with vLLM + Qwen3-VL / Qwen2.5-VL
+# Install with: pip install -r requirements-gpu.txt
+
+vllm>=0.11.0
+transformers>=4.57.0
+qwen-vl-utils>=0.0.14
+opencv-python-headless
+pillow
+pydantic>=2.0.0
+bert-score

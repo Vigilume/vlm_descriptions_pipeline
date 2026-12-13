@@ -1,0 +1,129 @@
+"""vLLM wrapper for Qwen3-VL and Qwen2.5-VL video captioning and event summarization."""
+
+import os
+import time
+
+import torch
+from qwen_vl_utils import process_vision_info
+from transformers import AutoProcessor
+from vllm import LLM, SamplingParams
+
+from prompts import CAPTION_PROMPT, SUMMARIZE_PROMPT
+from sampler import VideoChunk
+from schemas import ChunkDescription, parse_chunk_json
+
+os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+DEFAULT_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct-FP8"
+
+
+def get_gpu_used_gb() -> float:
+    """Measure total GPU VRAM used (works even when vLLM spawns a worker subprocess)."""
+    if not torch.cuda.is_available():
+        return 0.0
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    return round((total_bytes - free_bytes) / 1024**3, 3)
+
+
+class QwenVLM:
+    """Loads Qwen3-VL / Qwen2.5-VL with vLLM for batched captioning and summarization."""
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_MODEL_ID,
+        gpu_memory_utilization: float = 0.80,
+        max_model_len: int = 8192,
+    ) -> None:
+        self.model_id = model_id
+        t0 = time.perf_counter()
+
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.patch_size = getattr(self.processor.image_processor, "patch_size", 16)
+        merge_size = getattr(self.processor.image_processor, "merge_size", 2)
+        self.spatial_multiple = self.patch_size * merge_size  # 32 for Qwen3-VL, 28 for Qwen2.5-VL
+
+        self.llm = LLM(
+            model=model_id,
+            dtype="auto",
+            gpu_memory_utilization=gpu_memory_utilization,
+            max_model_len=max_model_len,
+            limit_mm_per_prompt={"video": 1},
+            enforce_eager=True,
+        )
+        self.sampling_params = SamplingParams(temperature=0.0, max_tokens=384)
+
+        self.model_load_sec = time.perf_counter() - t0
+        self.peak_gpu_vram_gb = get_gpu_used_gb()
+
+    def _update_peak_vram(self) -> None:
+        self.peak_gpu_vram_gb = max(self.peak_gpu_vram_gb, get_gpu_used_gb())
+
+    def caption_chunks(self, chunks: list[VideoChunk], sample_fps: float) -> list[ChunkDescription]:
+        """Caption all video chunks in one vLLM batch and parse each into ChunkDescription."""
+        requests = []
+        for chunk in chunks:
+            frames = chunk.frames if len(chunk.frames) >= 2 else [chunk.frames[0], chunk.frames[0]]
+            w, h = frames[0].size
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "video", "video": frames, "fps": sample_fps, "resized_width": w, "resized_height": h},
+                    {"type": "text", "text": CAPTION_PROMPT.format(start_sec=chunk.start_sec, end_sec=chunk.end_sec)},
+                ],
+            }]
+            prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            _, video_inputs, video_kwargs = process_vision_info(
+                messages,
+                image_patch_size=self.patch_size,
+                return_video_kwargs=True,
+                return_video_metadata=True,
+            )
+            requests.append({
+                "prompt": prompt,
+                "multi_modal_data": {"video": video_inputs},
+                "mm_processor_kwargs": video_kwargs,
+            })
+
+        outputs = self.llm.generate(requests, self.sampling_params)
+        self._update_peak_vram()
+
+        results: list[ChunkDescription] = []
+        for chunk, out in zip(chunks, outputs):
+            raw_text = out.outputs[0].text.strip()
+            try:
+                results.append(parse_chunk_json(raw_text, chunk.start_sec, chunk.end_sec))
+            except Exception as exc:
+                results.append(
+                    ChunkDescription(
+                        start_sec=chunk.start_sec,
+                        end_sec=chunk.end_sec,
+                        event_type="normal",
+                        description=raw_text or "No description generated.",
+                        reasoning=f"JSON parse fallback: {exc}",
+                    )
+                )
+        return results
+
+    def summarize_groups(self, groups: list[list[ChunkDescription]]) -> list[str]:
+        """Summarize multiple merged chunk groups in one vLLM batch."""
+        if not groups:
+            return []
+
+        requests = []
+        for group in groups:
+            segments = "\n".join(f"{c.start_sec:.2f}-{c.end_sec:.2f}s: {c.description}" for c in group)
+            messages = [{
+                "role": "user",
+                "content": SUMMARIZE_PROMPT.format(
+                    event_type=group[0].event_type,
+                    start_sec=group[0].start_sec,
+                    end_sec=group[-1].end_sec,
+                    segments=segments,
+                ),
+            }]
+            prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            requests.append({"prompt": prompt})
+
+        outputs = self.llm.generate(requests, self.sampling_params)
+        self._update_peak_vram()
+        return [out.outputs[0].text.strip() for out in outputs]
