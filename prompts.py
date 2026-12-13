@@ -2,7 +2,8 @@
 
 CAPTION_PROMPT = """You are a CCTV surveillance analyst reviewing a video clip ({start_sec:.2f}s to {end_sec:.2f}s).
 Describe the scene and people's actions as one continuous, objective paragraph (do not describe frames individually like "frame 1...").
-Classify `event_type` as "fight" ONLY if there is clear physical violence (punching, kicking, hitting, grappling, pushing, brawling, physical altercation); otherwise "normal".
+Classify `event_type` as "fight" ONLY if there is clear physical violence (punching, kicking, hitting, grappling, pushing, brawling, physical altercation or pinning/restraining another person by lying or sitting on top of them and using body weight to hold them down or prevent them from moving or getting up.
+); otherwise "normal".
 
 Return ONLY valid JSON with no extra text:
 {{

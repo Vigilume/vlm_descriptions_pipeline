@@ -44,6 +44,11 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_BERT_THRESHOLD,
         help=f"BERTScore F1 threshold for merging consecutive chunks (default: {DEFAULT_BERT_THRESHOLD}).",
     )
+    parser.add_argument(
+        "--no-thinking",
+        action="store_true",
+        help="Disable model thinking/reasoning mode (enabled by default for Qwen4).",
+    )
     return parser.parse_args()
 
 
@@ -57,6 +62,7 @@ def main() -> None:
     pipeline = SurveillanceDescriptionPipeline(
         model_id=args.model,
         bert_score_threshold=args.threshold,
+        enable_thinking=not args.no_thinking,
     )
     report = pipeline.run(
         video_path=video_path,

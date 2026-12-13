@@ -17,9 +17,10 @@ class SurveillanceDescriptionPipeline:
         self,
         model_id: str = DEFAULT_MODEL_ID,
         bert_score_threshold: float = DEFAULT_BERT_THRESHOLD,
+        enable_thinking: bool = True,
     ) -> None:
         self.bert_score_threshold = bert_score_threshold
-        self.vlm = QwenVLM(model_id=model_id)
+        self.vlm = QwenVLM(model_id=model_id, enable_thinking=enable_thinking)
 
     def run(
         self,

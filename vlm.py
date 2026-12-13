@@ -1,4 +1,4 @@
-"""vLLM wrapper for Qwen3-VL and Qwen2.5-VL video captioning and event summarization."""
+"""vLLM wrapper for Qwen4 / Qwen3-VL / Qwen2.5-VL video captioning and summarization."""
 
 import os
 import time
@@ -10,11 +10,11 @@ from vllm import LLM, SamplingParams
 
 from prompts import CAPTION_PROMPT, SUMMARIZE_PROMPT
 from sampler import VideoChunk
-from schemas import ChunkDescription, parse_chunk_json
+from schemas import ChunkDescription, parse_chunk_json, split_thinking
 
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
-DEFAULT_MODEL_ID = "Qwen/Qwen3-VL-8B-Instruct-FP8"
+DEFAULT_MODEL_ID = "Qwen/Qwen4-35B-A3B-FP8"
 
 
 def get_gpu_used_gb() -> float:
@@ -26,37 +26,54 @@ def get_gpu_used_gb() -> float:
 
 
 class QwenVLM:
-    """Loads Qwen3-VL / Qwen2.5-VL with vLLM for batched captioning and summarization."""
+    """Loads Qwen4 / Qwen3-VL / Qwen2.5-VL with vLLM for batched captioning and summarization."""
 
     def __init__(
         self,
         model_id: str = DEFAULT_MODEL_ID,
-        gpu_memory_utilization: float = 0.80,
-        max_model_len: int = 8192,
+        enable_thinking: bool = True,
+        gpu_memory_utilization: float = 0.90,
+        max_model_len: int = 16384,
     ) -> None:
         self.model_id = model_id
+        self.enable_thinking = enable_thinking
         t0 = time.perf_counter()
 
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.patch_size = getattr(self.processor.image_processor, "patch_size", 16)
-        merge_size = getattr(self.processor.image_processor, "merge_size", 2)
-        self.spatial_multiple = self.patch_size * merge_size  # 32 for Qwen3-VL, 28 for Qwen2.5-VL
+        self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        image_proc = getattr(self.processor, "image_processor", None)
+        self.patch_size = getattr(image_proc, "patch_size", 16)
+        merge_size = getattr(image_proc, "merge_size", 2)
+        self.spatial_multiple = self.patch_size * merge_size  # 32 for Qwen4/Qwen3-VL, 28 for Qwen2.5-VL
 
         self.llm = LLM(
             model=model_id,
-            dtype="auto",
+            trust_remote_code=True,
+            dtype="bfloat16",
             gpu_memory_utilization=gpu_memory_utilization,
             max_model_len=max_model_len,
             limit_mm_per_prompt={"video": 1},
             enforce_eager=True,
         )
-        self.sampling_params = SamplingParams(temperature=0.0, max_tokens=384)
+
+        # Thinking mode needs extra token budget and non-zero temperature to avoid repetition loops.
+        if enable_thinking:
+            self.sampling_params = SamplingParams(temperature=0.6, top_p=0.95, max_tokens=2048)
+        else:
+            self.sampling_params = SamplingParams(temperature=0.0, max_tokens=384)
 
         self.model_load_sec = time.perf_counter() - t0
         self.peak_gpu_vram_gb = get_gpu_used_gb()
 
     def _update_peak_vram(self) -> None:
         self.peak_gpu_vram_gb = max(self.peak_gpu_vram_gb, get_gpu_used_gb())
+
+    def _render_prompt(self, messages: list) -> str:
+        return self.processor.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=self.enable_thinking,
+        )
 
     def caption_chunks(self, chunks: list[VideoChunk], sample_fps: float) -> list[ChunkDescription]:
         """Caption all video chunks in one vLLM batch and parse each into ChunkDescription."""
@@ -71,7 +88,7 @@ class QwenVLM:
                     {"type": "text", "text": CAPTION_PROMPT.format(start_sec=chunk.start_sec, end_sec=chunk.end_sec)},
                 ],
             }]
-            prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            prompt = self._render_prompt(messages)
             _, video_inputs, video_kwargs = process_vision_info(
                 messages,
                 image_patch_size=self.patch_size,
@@ -93,13 +110,15 @@ class QwenVLM:
             try:
                 results.append(parse_chunk_json(raw_text, chunk.start_sec, chunk.end_sec))
             except Exception as exc:
+                thinking, answer = split_thinking(raw_text)
                 results.append(
                     ChunkDescription(
                         start_sec=chunk.start_sec,
                         end_sec=chunk.end_sec,
                         event_type="normal",
-                        description=raw_text or "No description generated.",
+                        description=answer or "No description generated.",
                         reasoning=f"JSON parse fallback: {exc}",
+                        thinking=thinking,
                     )
                 )
         return results
@@ -121,9 +140,8 @@ class QwenVLM:
                     segments=segments,
                 ),
             }]
-            prompt = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            requests.append({"prompt": prompt})
+            requests.append({"prompt": self._render_prompt(messages)})
 
         outputs = self.llm.generate(requests, self.sampling_params)
         self._update_peak_vram()
-        return [out.outputs[0].text.strip() for out in outputs]
+        return [split_thinking(out.outputs[0].text)[1] for out in outputs]
